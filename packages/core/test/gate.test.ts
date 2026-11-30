@@ -26,6 +26,30 @@ describe("ScopeGate — deny by default", () => {
   it("blocks an unparseable URL", () => {
     expect(gate.check("not a url").allowed).toBe(false);
   });
+  it("does not let an allow prefix leak to a sibling route", () => {
+    // "/app" must not allow "/application" — prefixes are route boundaries.
+    const pathScoped = ScopeFile.parse({
+      target: "http://localhost:3000/",
+      objective: "test",
+      allow: { hosts: ["localhost"], paths: ["/app"] },
+    });
+    const g = new ScopeGate(pathScoped);
+    expect(g.check("http://localhost:3000/app").allowed).toBe(true);
+    expect(g.check("http://localhost:3000/app/x").allowed).toBe(true);
+    expect(g.check("http://localhost:3000/application").allowed).toBe(false);
+  });
+  it("does not let a deny prefix over-match a sibling route", () => {
+    // deny "/logout" must not also block "/logouts".
+    const g = ScopeFile.parse({
+      target: "http://localhost:3000/",
+      objective: "test",
+      allow: { hosts: ["localhost"], paths: ["/"] },
+      deny: { paths: ["/logout"] },
+    });
+    const gate2 = new ScopeGate(g);
+    expect(gate2.check("http://localhost:3000/logout").allowed).toBe(false);
+    expect(gate2.check("http://localhost:3000/logouts").allowed).toBe(true);
+  });
   // TODO(R3): add adversarial cases — encoded hosts, path traversal (/app/../admin),
   // case tricks, userinfo@host confusion, SSRF-style redirects.
 });

@@ -3,6 +3,7 @@ import { bus } from "../events/bus.js";
 import type { ScopeGate } from "../scope/gate.js";
 import type { ScopeFile } from "../scope/schema.js";
 import type { Session, SessionRequest, SessionResponse } from "./index.js";
+import { RateLimiter } from "./rateLimiter.js";
 
 /**
  * Tier 2: real headless browser for JS-driven auth, SPA state, and proving an
@@ -13,12 +14,16 @@ export class BrowserSession implements Session {
   readonly tier = 2 as const;
   private browser?: Browser;
   private page?: Page;
+  private readonly limiter: RateLimiter;
 
   constructor(
     private readonly scope: ScopeFile,
     private readonly gate: ScopeGate,
     private readonly boundary: string,
-  ) {}
+    limiter?: RateLimiter,
+  ) {
+    this.limiter = limiter ?? new RateLimiter(scope.maxRequestsPerSecond);
+  }
 
   private async ensure(): Promise<Page> {
     if (!this.page) {
@@ -41,6 +46,7 @@ export class BrowserSession implements Session {
     const page = await this.ensure();
     const d = this.gate.check(cred.loginUrl);
     if (!d.allowed) throw new Error(`login URL out of scope: ${d.reason}`);
+    await this.limiter.wait();
     await page.goto(cred.loginUrl, { waitUntil: "domcontentloaded" });
 
     // JS-driven login: fill the first identity + password fields and submit.
@@ -71,6 +77,7 @@ export class BrowserSession implements Session {
 
   async request(req: SessionRequest): Promise<SessionResponse> {
     const page = await this.ensure();
+    await this.limiter.wait();
     const res = await page.goto(req.url, { waitUntil: "networkidle" });
     return {
       status: res?.status() ?? 0,

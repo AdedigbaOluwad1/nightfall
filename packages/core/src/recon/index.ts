@@ -22,10 +22,25 @@ export interface ReconEndpoint {
 export interface ReconResult {
   fingerprints: Fingerprint[];
   endpoints: ReconEndpoint[];
+  /**
+   * Parameterized API route templates mined from JS bundles (e.g.
+   * `/front/orgs/{owner}/secrets`). Kept apart from `endpoints` because the
+   * placeholders make them non-requestable as-is — they are the map for the
+   * authenticated authz phase, not probe targets.
+   */
+  apiTemplates: string[];
 }
 
-/** Bounds so a cold run never crawls forever. */
-const CRAWL_LIMIT = 12;
+/**
+ * Bounds so a cold run never crawls forever. A single-page app spends almost
+ * all its links on JS/CSS bundles, and the API surface we care about lives
+ * inside those bundles — too low a cap exhausts the crawl on assets before the
+ * main bundle is ever fetched, so this is set well above the old handful.
+ */
+const CRAWL_LIMIT = 40;
+
+/** Upper bound on route literals mined from JS, so a huge bundle can't flood. */
+const API_PATH_CAP = 500;
 
 /** Low-noise discovery paths worth a direct look (all still gate-checked). */
 const KNOWN_PATHS = ["/", "/robots.txt", "/login", "/admin", "/sitemap.xml"];
@@ -44,6 +59,7 @@ export async function recon(
   const origin = new URL(scope.target).origin;
   const fingerprints: Fingerprint[] = [];
   const endpoints = new Map<string, ReconEndpoint>();
+  const apiTemplates = new Set<string>();
   const visited = new Set<string>();
   const queue: string[] = [];
 
@@ -63,6 +79,10 @@ export async function recon(
   };
 
   for (const p of KNOWN_PATHS) enqueue(origin + p);
+  // Seed from every in-scope path prefix too, so a path-scoped target (only
+  // certain routes authorized) gets each of its entry points crawled, not just
+  // the single `target` URL. Out-of-scope known paths are dropped by the gate.
+  for (const p of scope.allow.paths) enqueue(origin + p);
   enqueue(scope.target);
 
   while (queue.length > 0 && visited.size < CRAWL_LIMIT) {
@@ -100,6 +120,28 @@ export async function recon(
       });
     }
 
+    // SPAs ship their API surface inside JS bundles, not in <a>/<form> markup.
+    // Mine those bundles for route literals: concrete paths become probeable
+    // endpoints, while parameterized templates are inventoried for the
+    // authenticated phase (requesting a raw `{id}` template only makes noise).
+    const ctype = res.headers["content-type"] ?? "";
+    if (/javascript|ecmascript/i.test(ctype) || /\.m?js(?:$|\?)/i.test(url)) {
+      const { concrete, templates } = extractApiPaths(res.body);
+      for (const path of concrete) {
+        const abs = resolveOnOrigin(path, origin, gate);
+        if (abs) {
+          endpoints.set(`GET ${abs}`, { url: abs, method: "GET", hasParams: abs.includes("?") });
+        }
+      }
+      for (const path of templates) {
+        if (apiTemplates.size >= API_PATH_CAP) break;
+        // Gate-check a placeholder-free form; store the readable template.
+        if (resolveOnOrigin(path.replace(/\$?\{[^}]+\}/g, "x"), origin, gate)) {
+          apiTemplates.add(origin + path);
+        }
+      }
+    }
+
     const parsed = new URL(url);
     if (parsed.search) {
       endpoints.set(`GET ${url}`, { url, method: "GET", hasParams: true });
@@ -117,7 +159,11 @@ export async function recon(
       version: fp.version,
     });
   }
-  return { fingerprints: merged, endpoints: [...endpoints.values()] };
+  return {
+    fingerprints: merged,
+    endpoints: [...endpoints.values()],
+    apiTemplates: [...apiTemplates],
+  };
 }
 
 /**
@@ -159,4 +205,59 @@ async function techDetect(origin: string, gate: ScopeGate): Promise<Fingerprint[
   }
 
   return out;
+}
+
+/** Resolve `path` against `origin`, keeping it only if it stays on-origin and the gate allows it. */
+function resolveOnOrigin(path: string, origin: string, gate: ScopeGate): string | undefined {
+  let abs: string;
+  try {
+    abs = new URL(path, origin).toString();
+  } catch {
+    return undefined;
+  }
+  if (new URL(abs).origin !== origin) return undefined;
+  return gate.check(abs).allowed ? abs : undefined;
+}
+
+// --- JS bundle route mining -------------------------------------------------
+// A single-page app's real attack surface is the set of API routes its bundle
+// calls, which never appear as <a>/<form> targets. We recover them from string
+// literals in the JS, drop UI routes and static assets, and split parameterized
+// templates (`/x/{id}`, `/x/${expr}`) from directly-fetchable concrete paths.
+
+/** Quoted or backtick literal beginning with a single leading slash. */
+const PATH_LITERAL_RE = /["'`](\/[A-Za-z0-9_\-./~:%${}]+)["'`]/g;
+/** `{id}` (OpenAPI-style) or `${expr}` (JS template) placeholder. */
+const PLACEHOLDER_RE = /\$?\{[^}]+\}/;
+/** Static-asset extensions we never treat as API routes. */
+const ASSET_EXT_RE =
+  /\.(?:m?js|cjs|css|map|png|jpe?g|gif|svg|ico|webp|avif|woff2?|ttf|eot|mp4|webm|txt|xml|html?|json|wasm)(?:\?|$)/i;
+/** Static-asset path prefixes. */
+const ASSET_PREFIX_RE = /^\/(?:assets|static|_next|_nuxt|images?|img|fonts?|css|js)\//i;
+/** A segment that marks a literal as an API route rather than a UI/doc link. */
+const API_SIGNAL_RE =
+  /(?:\$?\{[^}]+\}|\/v\d+(?:\/|$)|^\/(?:front|api|internal|graphql|rest|oauth2?|auth|admin|rpc|webhooks?|hooks)(?:\/|$))/i;
+
+/**
+ * Mine API route literals from a JS bundle body. Returns `concrete` (directly
+ * requestable) and `templates` (contain placeholders — for the authenticated
+ * authz phase). Both are de-duplicated and capped.
+ */
+export function extractApiPaths(body: string): { concrete: string[]; templates: string[] } {
+  const concrete = new Set<string>();
+  const templates = new Set<string>();
+  PATH_LITERAL_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = PATH_LITERAL_RE.exec(body)) !== null) {
+    const path = m[1];
+    if (!path || path.startsWith("//")) continue; // protocol-relative URL, not a path
+    if (path.length < 4 || path.length > 512) continue;
+    const templated = PLACEHOLDER_RE.test(path);
+    if (!templated && !path.includes("/", 1)) continue; // need >=2 segments unless templated
+    if (ASSET_PREFIX_RE.test(path) || ASSET_EXT_RE.test(path)) continue;
+    if (!API_SIGNAL_RE.test(path)) continue;
+    (templated ? templates : concrete).add(path);
+    if (concrete.size + templates.size >= API_PATH_CAP) break;
+  }
+  return { concrete: [...concrete], templates: [...templates] };
 }

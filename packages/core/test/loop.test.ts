@@ -29,7 +29,7 @@ class FakeSession implements Session {
 function baseDeps(over: Partial<LoopDeps>): Partial<LoopDeps> {
   return {
     session: new FakeSession(),
-    recon: async () => ({ fingerprints: [], endpoints: [] }),
+    recon: async () => ({ fingerprints: [], endpoints: [], apiTemplates: [] }),
     hypothesize: async () => [],
     escalate: async () => undefined,
     record: () => {},
@@ -87,6 +87,43 @@ describe("runLoop — the decide/recover loop", () => {
     expect(state.findings).toBe(0);
   });
 
+  it("recon mode records observations and never fires an attempt", async () => {
+    const reconScope = ScopeFile.parse({
+      target: "http://localhost:3000/",
+      objective: "map the surface",
+      allow: { hosts: ["localhost"], paths: ["/"] },
+      mode: "recon",
+    });
+    const findings: Finding[] = [];
+
+    const state = await runLoop(
+      reconScope,
+      new ScopeGate(reconScope),
+      gateway,
+      baseDeps({
+        recon: async () => ({
+          fingerprints: [{ component: "nginx", version: "1.25" }],
+          endpoints: [{ url: "http://localhost:3000/login", method: "POST", hasParams: true }],
+          apiTemplates: [],
+        }),
+        hypothesize: async () => {
+          throw new Error("hypothesis must not run in recon mode");
+        },
+        attempt: async () => {
+          throw new Error("attempt must not run in recon mode");
+        },
+        record: (f) => findings.push(f),
+      }),
+    );
+
+    expect(state.steps).toBe(0); // no attempt steps spent
+    expect(state.objectiveReached).toBe(false);
+    // one fingerprint finding + one endpoint-inventory finding
+    expect(findings.map((f) => f.severity)).toEqual(["info", "info"]);
+    expect(findings[0]?.title).toContain("nginx");
+    expect(findings[1]?.title).toContain("Endpoint inventory");
+  });
+
   it("halts when the budget cap is reached before spending steps", async () => {
     const state = await runLoop(
       scope,
@@ -96,6 +133,7 @@ describe("runLoop — the decide/recover loop", () => {
         recon: async () => ({
           fingerprints: [{ component: "nginx", version: "1.0" }],
           endpoints: [],
+          apiTemplates: [],
         }),
         hypothesize: async () => {
           bus.emit("gateway.call", {

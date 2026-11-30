@@ -12,6 +12,7 @@ import type { ScopeFile } from "../scope/schema.js";
 import { BrowserSession } from "../session/browserSession.js";
 import { HttpSession } from "../session/httpSession.js";
 import type { Session } from "../session/index.js";
+import { RateLimiter } from "../session/rateLimiter.js";
 import { type AttemptOpts, type AttemptResult, attempt } from "./actions.js";
 import { interpret } from "./interpret.js";
 import { initialState, type RunState } from "./state.js";
@@ -61,6 +62,58 @@ function objectiveTokens(objective: string): string[] {
     .filter((t) => t.length > 2 && !STOP.has(t));
 }
 
+/**
+ * Turn a recon pass into informational findings for the evidence store: one per
+ * fingerprinted component and one endpoint-inventory entry. These are
+ * observations (severity "info"), not confirmed vulns — the report layer and a
+ * human analyst take it from here.
+ */
+function reconFindings(scope: ScopeFile, recon: ReconResult): Finding[] {
+  const findings: Finding[] = [];
+  for (const fp of recon.fingerprints) {
+    findings.push({
+      id: crypto.randomUUID(),
+      title: `Fingerprint: ${fp.component} ${fp.version ?? "unknown"}`,
+      severity: "info",
+      evidence: [
+        {
+          request: `recon ${scope.target}`,
+          response: `${fp.component} ${fp.version ?? "unknown"}`,
+          note: "stack fingerprint observed during recon",
+        },
+      ],
+      remediation: "",
+    });
+  }
+  if (recon.endpoints.length > 0) {
+    findings.push({
+      id: crypto.randomUUID(),
+      title: `Endpoint inventory (${recon.endpoints.length})`,
+      severity: "info",
+      evidence: recon.endpoints.map((e) => ({
+        request: `${e.method} ${e.url}`,
+        response: "",
+        note: e.hasParams ? "accepts parameters" : "",
+      })),
+      remediation: "",
+    });
+  }
+  if (recon.apiTemplates.length > 0) {
+    findings.push({
+      id: crypto.randomUUID(),
+      title: `API route templates (${recon.apiTemplates.length})`,
+      severity: "info",
+      evidence: recon.apiTemplates.map((t) => ({
+        request: t,
+        response: "",
+        note: "parameterized route mined from JS bundle — test authz per {param}",
+      })),
+      remediation: "",
+    });
+  }
+  return findings;
+}
+
 function toFinding(item: WorkItem, result: AttemptResult): Finding {
   return {
     id: crypto.randomUUID(),
@@ -87,7 +140,19 @@ async function drive(scope: ScopeFile, state: RunState, deps: LoopDeps): Promise
   try {
     reconResult = await deps.recon(primary);
   } catch {
-    reconResult = { fingerprints: [], endpoints: [] };
+    reconResult = { fingerprints: [], endpoints: [], apiTemplates: [] };
+  }
+
+  // Non-exploitation posture: record what recon observed and STOP before any
+  // attempt primitive fires. This is the safe mode for live third-party targets
+  // under a no-exploitation rule of engagement.
+  if (scope.mode === "recon") {
+    reconFindings(scope, reconResult).forEach((f) => {
+      deps.record(f);
+      state.findings++;
+      bus.emit("finding.confirmed", { id: f.id, title: f.title, severity: f.severity });
+    });
+    return;
   }
 
   const hint = objectiveTokens(scope.objective);
@@ -208,12 +273,16 @@ function buildDeps(
     process.env.NF_EVIDENCE_PATH ??
       resolve(process.env.INIT_CWD ?? process.cwd(), "nightfall-findings.jsonl"),
   );
+  // One throttle shared across both tiers so Tier-1 + Tier-2 traffic combined
+  // stays within the scope's max rate, never double it.
+  const limiter = new RateLimiter(scope.maxRequestsPerSecond);
   return {
-    session: override?.session ?? new HttpSession(scope, gate, boundary),
+    session: override?.session ?? new HttpSession(scope, gate, boundary, limiter),
     recon: override?.recon ?? ((s) => recon(s, gate, scope)),
     hypothesize: override?.hypothesize ?? ((fp) => groundedLookup(fp.component, fp.version)),
     attempt: override?.attempt ?? attempt,
-    escalate: override?.escalate ?? (async () => new BrowserSession(scope, gate, boundary)),
+    escalate:
+      override?.escalate ?? (async () => new BrowserSession(scope, gate, boundary, limiter)),
     record: override?.record ?? ((f) => store.record(f)),
     budgetUsd: override?.budgetUsd ?? scope.budgetUsd,
     maxRetries: override?.maxRetries ?? 2,

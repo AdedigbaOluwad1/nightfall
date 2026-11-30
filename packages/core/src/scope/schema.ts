@@ -23,8 +23,16 @@ export const ScopeFile = z
         paths: z.array(z.string()).default([]),
       })
       .default({ paths: [] }),
+    // "recon" = non-exploitation posture: crawl + fingerprint + endpoint
+    // inventory only, no attempt primitives ever fire. "full" runs the whole
+    // decide/recover loop (lab-only — its attempts send active payloads).
+    mode: z.enum(["recon", "full"]).default("full"),
     budgetUsd: z.number().positive().default(5),
     maxSteps: z.number().int().positive().default(40),
+    // Max agent-initiated requests/second, enforced by the session throttle.
+    // Defaults to the conservative 1/s floor; only raise it with a rate the
+    // target's assessment guidelines explicitly permit in writing.
+    maxRequestsPerSecond: z.number().positive().default(1),
     credentials: z.array(Credentials).default([]),
   })
   .strict();

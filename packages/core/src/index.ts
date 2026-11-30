@@ -23,3 +23,4 @@ export { ScopeGate } from "./scope/gate.js";
 export { loadScope } from "./scope/parser.js";
 export { ScopeFile } from "./scope/schema.js";
 export { BrowserSession, HttpSession, type Session } from "./session/index.js";
+export { type Clock, RateLimiter } from "./session/rateLimiter.js";

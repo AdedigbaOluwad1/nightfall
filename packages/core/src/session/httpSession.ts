@@ -5,6 +5,7 @@ import { bus } from "../events/bus.js";
 import type { ScopeGate } from "../scope/gate.js";
 import type { ScopeFile } from "../scope/schema.js";
 import type { Session, SessionRequest, SessionResponse } from "./index.js";
+import { RateLimiter } from "./rateLimiter.js";
 
 /** Field names we treat as the username/identity input, in priority order. */
 const USER_FIELDS = ["username", "user", "email", "login", "user_name", "name"];
@@ -17,11 +18,16 @@ export class HttpSession implements Session {
   private readonly fetch = makeFetchCookie(fetch, this.jar);
   private loggedIn = false;
 
+  private readonly limiter: RateLimiter;
+
   constructor(
     private readonly scope: ScopeFile,
     private readonly gate: ScopeGate,
     private readonly boundary: string,
-  ) {}
+    limiter?: RateLimiter,
+  ) {
+    this.limiter = limiter ?? new RateLimiter(scope.maxRequestsPerSecond);
+  }
 
   /** Route every outbound call through the gate — fail closed on a block. */
   private async fetchGated(url: string, init?: RequestInit): Promise<Response> {
@@ -30,6 +36,8 @@ export class HttpSession implements Session {
       bus.emit("scope.blocked", { url, reason: decision.reason });
       throw new Error(`blocked by scope gate: ${decision.reason}`);
     }
+    // Throttle only requests the gate lets through; a block is free and instant.
+    await this.limiter.wait();
     return this.fetch(url, init);
   }
 
