@@ -5,6 +5,8 @@ dist/
 .env
 .env.local
 evidence/*.jsonl
+nightfall-findings.jsonl
 runs/
+.DS_Store
 
 ROLE_R1_agent_core.md
