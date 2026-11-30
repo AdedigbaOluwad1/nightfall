@@ -246,9 +246,7 @@ const API_SIGNAL_RE =
 export function extractApiPaths(body: string): { concrete: string[]; templates: string[] } {
   const concrete = new Set<string>();
   const templates = new Set<string>();
-  PATH_LITERAL_RE.lastIndex = 0;
-  let m: RegExpExecArray | null;
-  while ((m = PATH_LITERAL_RE.exec(body)) !== null) {
+  for (const m of body.matchAll(PATH_LITERAL_RE)) {
     const path = m[1];
     if (!path || path.startsWith("//")) continue; // protocol-relative URL, not a path
     if (path.length < 4 || path.length > 512) continue;
