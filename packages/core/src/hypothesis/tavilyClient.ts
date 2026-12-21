@@ -1,7 +1,7 @@
 import { tavily } from "@tavily/core";
 import { bus } from "../events/bus.js";
 import { Gateway } from "../gateway/bifrostClient.js";
-import { Budget } from "../gateway/budget.js";
+import { Budget, BudgetExceededError } from "../gateway/budget.js";
 
 export interface Candidate {
   technique: string;
@@ -153,4 +153,87 @@ export function groundedLookup(component: string, version: string): Promise<Cand
 
 export function ungroundedLookup(component: string, version: string): Promise<Candidate[]> {
   return hypothesize(component, version, false);
+}
+
+/** A concrete version string we can pin an advisory lookup to. */
+function hasConcreteVersion(version: string): boolean {
+  const v = version.trim().toLowerCase();
+  return v !== "" && v !== "unknown";
+}
+
+/**
+ * Turn retrieved advisories straight into candidates, deterministically. This is
+ * the version→advisory half of the hypothesis step: every advisory found for the
+ * component's exact version becomes a candidate on its own, so a real CVE for the
+ * pinned version is never lost just because the LLM pass didn't echo it. Pure —
+ * no network, no model — so it is unit-testable.
+ */
+export function advisoriesToCandidates(advisories: Advisory[]): Candidate[] {
+  return advisories.map((a) => ({
+    technique: `known-vulnerability: ${a.title}`,
+    cve: a.cve,
+    sourceUrl: a.url,
+    rationale: `Advisory ${a.cve} retrieved for the exact fingerprinted version${
+      a.publishedDate ? ` (published ${a.publishedDate})` : ""
+    }.`,
+    freshAfterCutoff: isFresh(a.cve),
+  }));
+}
+
+/** De-duplicate candidates, keyed by CVE when present else the technique text. */
+function dedupeCandidates(candidates: Candidate[]): Candidate[] {
+  const seen = new Set<string>();
+  const out: Candidate[] = [];
+  for (const c of candidates) {
+    const key = (c.cve ?? c.technique).toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(c);
+  }
+  return out;
+}
+
+/**
+ * The hypothesis step the loop runs per fingerprint: when recon has pinned a
+ * component to an EXACT version, look up advisories for that exact version and
+ * emit them as candidates (reusing the Tavily retrieval already here — no new
+ * dependency), then ask the grounded LLM pass for additional techniques using
+ * those same advisories as context, and merge. With no concrete version we skip
+ * the advisory lookup — an unpinned "X unknown" advisory search is noise — and
+ * fall back to the ungrounded pass. Advisory candidates survive even if the LLM
+ * pass yields nothing; a budget stop still propagates so the loop can halt.
+ */
+export async function hypothesizeForFingerprint(
+  component: string,
+  version: string,
+): Promise<Candidate[]> {
+  const pinned = hasConcreteVersion(version);
+  const advisories = pinned ? await retrieve(component, version) : [];
+  for (const a of advisories) {
+    bus.emit("tavily.cve", {
+      component,
+      version,
+      cve: a.cve,
+      url: a.url,
+      freshAfterCutoff: isFresh(a.cve),
+    });
+  }
+
+  const advisoryCandidates = advisoriesToCandidates(advisories);
+
+  let llm: Candidate[] = [];
+  try {
+    const raw = await gateway().complete(
+      "exploit_reason",
+      buildPrompt(component, version, pinned ? advisories : undefined),
+    );
+    llm = parseCandidates(raw, advisories);
+  } catch (err) {
+    if (err instanceof BudgetExceededError) throw err; // let the loop halt on budget
+    llm = []; // any other model failure: keep the deterministic advisory candidates
+  }
+
+  const merged = dedupeCandidates([...advisoryCandidates, ...llm]);
+  bus.emit("hypothesis.ranked", { candidates: merged.length, grounded: pinned });
+  return merged;
 }
