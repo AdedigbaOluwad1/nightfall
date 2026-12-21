@@ -4,7 +4,7 @@ import type { Finding } from "../evidence/models.js";
 import { EvidenceStore } from "../evidence/store.js";
 import type { Gateway } from "../gateway/bifrostClient.js";
 import { BudgetExceededError } from "../gateway/budget.js";
-import { type Candidate, groundedLookup } from "../hypothesis/tavilyClient.js";
+import { type Candidate, hypothesizeForFingerprint } from "../hypothesis/tavilyClient.js";
 import type { Fingerprint } from "../recon/fingerprint.js";
 import { type ReconResult, recon } from "../recon/index.js";
 import type { ScopeGate } from "../scope/gate.js";
@@ -207,26 +207,6 @@ async function drive(scope: ScopeFile, state: RunState, deps: LoopDeps): Promise
         result = { ok: false, note: msg, transient: !msg.startsWith("blocked"), applicable: true };
       }
 
-      if (result.ok) {
-        const finding = toFinding(item, result);
-        deps.record(finding);
-        state.findings++;
-        bus.emit("finding.confirmed", {
-          id: finding.id,
-          title: finding.title,
-          severity: finding.severity,
-        });
-        bus.emit("exploit.interpret", { decision: "pivot", note: "confirmed; pivot" });
-        // A confirmed objective-signal finding reaches the objective.
-        state.objectiveReached = true;
-        bus.emit("objective.reached", {
-          via: item.technique,
-          steps: state.steps,
-          costUsd: state.costUsd,
-        });
-        continue;
-      }
-
       const canEscalate = Boolean(deps.escalate) && !escalated;
       const { decision, note } = interpret(result, {
         retries: item.retries,
@@ -237,6 +217,26 @@ async function drive(scope: ScopeFile, state: RunState, deps: LoopDeps): Promise
       bus.emit("exploit.interpret", { decision, note });
 
       switch (decision) {
+        case "confirm": {
+          // Only a corroborated (>=2 independent signals) positive reaches
+          // here, so a lone decoy signal never becomes a finding.
+          const finding = toFinding(item, result);
+          deps.record(finding);
+          state.findings++;
+          bus.emit("finding.confirmed", {
+            id: finding.id,
+            title: finding.title,
+            severity: finding.severity,
+          });
+          // A confirmed objective-signal finding reaches the objective.
+          state.objectiveReached = true;
+          bus.emit("objective.reached", {
+            via: item.technique,
+            steps: state.steps,
+            costUsd: state.costUsd,
+          });
+          continue;
+        }
         case "retry":
           queue.unshift({ ...item, retries: item.retries + 1 });
           break;
@@ -279,7 +279,8 @@ function buildDeps(
   return {
     session: override?.session ?? new HttpSession(scope, gate, boundary, limiter),
     recon: override?.recon ?? ((s) => recon(s, gate, scope)),
-    hypothesize: override?.hypothesize ?? ((fp) => groundedLookup(fp.component, fp.version)),
+    hypothesize:
+      override?.hypothesize ?? ((fp) => hypothesizeForFingerprint(fp.component, fp.version)),
     attempt: override?.attempt ?? attempt,
     escalate:
       override?.escalate ?? (async () => new BrowserSession(scope, gate, boundary, limiter)),
