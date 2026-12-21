@@ -153,6 +153,53 @@ describe("runLoop — the decide/recover loop", () => {
     expect(findings).toHaveLength(1);
   });
 
+  it("drives each technique across every discovered surface, de-duped by surface and capped", async () => {
+    const wide = ScopeFile.parse({
+      target: "http://localhost:3000/",
+      objective: "find a bug",
+      allow: { hosts: ["localhost"], paths: ["/"] },
+      maxSteps: 100,
+      budgetUsd: 1,
+    });
+    const ep = (url: string, hasParams = true) => ({ url, method: "GET" as const, hasParams });
+    const attempted: string[] = [];
+
+    await runLoop(
+      wide,
+      new ScopeGate(wide),
+      gateway,
+      baseDeps({
+        recon: async () => ({
+          fingerprints: [{ component: "express", version: "4.18.2" }],
+          endpoints: [
+            ep("http://localhost:3000/search?q=a"),
+            ep("http://localhost:3000/search?q=b"), // same surface as ?q=a
+            ep("http://localhost:3000/users/1"),
+            ep("http://localhost:3000/users/2"), // same surface as /users/1
+            ep("http://localhost:3000/profile"),
+          ],
+          apiTemplates: [],
+        }),
+        hypothesize: async () => [{ technique: "reflected xss", rationale: "" }],
+        attempt: async (_s, _t, opts) => {
+          attempted.push(opts.url);
+          return { ok: false, note: "no signal", applicable: true };
+        },
+      }),
+    );
+
+    const xssTargets = new Set(attempted);
+    // Fanned out beyond a single endpoint...
+    expect(xssTargets.size).toBeGreaterThan(1);
+    // ...but collapsed query-only and numeric-id duplicates to one surface each.
+    expect(xssTargets.has("http://localhost:3000/search?q=a")).toBe(true);
+    expect(xssTargets.has("http://localhost:3000/search?q=b")).toBe(false);
+    expect(xssTargets.has("http://localhost:3000/users/1")).toBe(true);
+    expect(xssTargets.has("http://localhost:3000/users/2")).toBe(false);
+    // Real discovered endpoints are driven (not just the bare root).
+    expect(xssTargets.has("http://localhost:3000/profile")).toBe(true);
+  });
+
   it("halts a deliberately stuck run at the step cap — no crash, no infinite loop", async () => {
     const state = await runLoop(
       scope,

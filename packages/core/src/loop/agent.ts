@@ -63,6 +63,59 @@ function objectiveTokens(objective: string): string[] {
 }
 
 /**
+ * Upper bound on how many distinct surfaces a single run fans each technique
+ * across. A large SPA can expose hundreds of endpoints; without a cap, every
+ * check would fire against every one of them and the step/budget caps would be
+ * spent on near-duplicate URLs. Eight unique surfaces is enough to exercise the
+ * real variety of a target while staying bounded.
+ */
+const MAX_PROBE_TARGETS = 8;
+
+/**
+ * Collapse a URL to the distinct "surface" it represents: drop the query string
+ * and replace per-record id segments (all-digit, or long hex/uuid-like) with a
+ * placeholder, so `/users/1`, `/users/2` and `/users/9f3a…` are one surface and
+ * `/search?q=a`, `/search?q=b` are one surface. Keyed probing then spends the
+ * cap on genuinely different endpoints, not the same handler many times over.
+ */
+function surfaceKey(url: string): string {
+  try {
+    const u = new URL(url);
+    const path = u.pathname
+      .split("/")
+      .map((seg) => (/^\d+$/.test(seg) || /^[0-9a-f]{8,}$/i.test(seg) ? ":id" : seg))
+      .join("/");
+    return `${u.origin}${path}`;
+  } catch {
+    return url;
+  }
+}
+
+/**
+ * The bounded set of URLs to drive each technique against. Discovered endpoints
+ * come first (parameterized ones first, since injection/XSS/cache sinks live
+ * there), de-duplicated by surface and capped at MAX_PROBE_TARGETS. The target
+ * root is always included as a floor: when recon found no endpoints it is the
+ * only target (and actions.ts's Juice-Shop fallback applies); when recon found
+ * endpoints they are preferred, so the checks run on the real surface.
+ */
+function probeTargets(recon: ReconResult, target: string): string[] {
+  const ordered = [
+    ...recon.endpoints.filter((e) => e.hasParams).map((e) => e.url),
+    ...recon.endpoints.filter((e) => !e.hasParams).map((e) => e.url),
+  ];
+  const bySurface = new Map<string, string>();
+  for (const url of ordered) {
+    const key = surfaceKey(url);
+    if (!bySurface.has(key)) bySurface.set(key, url);
+    if (bySurface.size >= MAX_PROBE_TARGETS) break;
+  }
+  const targets = [...bySurface.values()];
+  if (!targets.includes(target)) targets.push(target);
+  return targets;
+}
+
+/**
  * Turn a recon pass into informational findings for the evidence store: one per
  * fingerprinted component and one endpoint-inventory entry. These are
  * observations (severity "info"), not confirmed vulns — the report layer and a
@@ -156,11 +209,17 @@ async function drive(scope: ScopeFile, state: RunState, deps: LoopDeps): Promise
   }
 
   const hint = objectiveTokens(scope.objective);
-  const probeUrl = reconResult.endpoints[0]?.url ?? scope.target;
+  // Drive every technique across the surface recon actually found, not just the
+  // first endpoint. When recon discovered real endpoints these are used (so the
+  // injection/XSS/cache/path checks fire on the live site, not the hardcoded
+  // Juice-Shop fallback paths in actions.ts); the fallback engages only when the
+  // bare target root is all we have (recon found nothing — the lab case).
+  const targets = probeTargets(reconResult, scope.target);
   const queue: WorkItem[] = [];
 
   // Grounded hypotheses per fingerprint — best-effort; a budget stop here just
-  // means we proceed with the generic access probes below.
+  // means we proceed with the generic access probes below. Each candidate is
+  // tried against every probe target (bounded — see probeTargets).
   for (const fp of reconResult.fingerprints) {
     if (state.costUsd >= deps.budgetUsd) break;
     let candidates: Candidate[] = [];
@@ -170,15 +229,17 @@ async function drive(scope: ScopeFile, state: RunState, deps: LoopDeps): Promise
       if (err instanceof BudgetExceededError) break;
     }
     for (const c of candidates) {
-      queue.push({ technique: c.technique, url: probeUrl, tier: 1, retries: 0, cve: c.cve });
+      for (const url of targets) {
+        queue.push({ technique: c.technique, url, tier: 1, retries: 0, cve: c.cve });
+      }
     }
   }
 
-  // Always probe the discovered surface + the target itself for broken access.
-  for (const ep of reconResult.endpoints) {
-    queue.push({ technique: "access-probe", url: ep.url, tier: 1, retries: 0 });
+  // Broken-access baseline across the same bounded target set (which already
+  // includes the target root).
+  for (const url of targets) {
+    queue.push({ technique: "access-probe", url, tier: 1, retries: 0 });
   }
-  queue.push({ technique: "access-probe", url: scope.target, tier: 1, retries: 0 });
 
   let tier2: Session | undefined;
   let escalated = false;
