@@ -1,5 +1,6 @@
 import { resolve } from "node:path";
 import { bus } from "../events/bus.js";
+import type { NightfallEvents } from "../events/types.js";
 import type { Finding } from "../evidence/models.js";
 import { EvidenceStore } from "../evidence/store.js";
 import type { Gateway } from "../gateway/bifrostClient.js";
@@ -123,6 +124,23 @@ function toFinding(item: WorkItem, result: AttemptResult): Finding {
       ? [{ ...result.evidence, note: result.evidence.note ?? result.note }]
       : [{ request: `GET ${item.url}`, response: "", note: result.note }],
     remediation: "",
+  };
+}
+
+/** Build a Finding from a PII exposure. Samples are already masked. */
+function piiFinding(e: NightfallEvents["pii.exposure"]): Finding {
+  return {
+    id: crypto.randomUUID(),
+    title: `PII exposure (${e.kinds.join(", ")}) at ${e.url}`,
+    severity: e.severity,
+    evidence: e.samples.map((s) => ({
+      request: `GET ${e.url}`,
+      response: `${s.path}: ${s.kind} = ${s.sample}`,
+      note: "PII detected in response (value masked)",
+    })),
+    remediation:
+      "Confirm whether this field should be exposed to the requesting principal; " +
+      "scope PII to authorized, authenticated contexts and strip it from public responses.",
   };
 }
 
@@ -308,18 +326,40 @@ export async function runLoop(
   const onCost = (e: { costUsd: number }) => {
     state.costUsd += e.costUsd;
   };
+
+  const deps = buildDeps(scope, gate, gateway, override);
+
+  // Record PII exposures surfaced by recon or the attempt layer. One finding
+  // per URL (first wins), so a surface re-scanned during the loop is not
+  // reported twice. This runs in every mode — PII is an observation, not an
+  // exploit — so the highest-value finding class is surfaced automatically.
+  const seenPii = new Set<string>();
+  const onPii = (e: NightfallEvents["pii.exposure"]) => {
+    if (seenPii.has(e.url)) return;
+    seenPii.add(e.url);
+    const finding = piiFinding(e);
+    deps.record(finding);
+    state.findings++;
+    bus.emit("finding.confirmed", {
+      id: finding.id,
+      title: finding.title,
+      severity: finding.severity,
+    });
+  };
+
   bus.on("scope.blocked", onBlocked);
   bus.on("gateway.call", onCost);
+  bus.on("pii.exposure", onPii);
 
   bus.emit("run.start", { runId, target: scope.target, objective: scope.objective });
 
-  const deps = buildDeps(scope, gate, gateway, override);
   try {
     await drive(scope, state, deps);
   } finally {
     await deps.session.dispose().catch(() => undefined);
     bus.off("scope.blocked", onBlocked);
     bus.off("gateway.call", onCost);
+    bus.off("pii.exposure", onPii);
   }
 
   bus.emit("run.end", {

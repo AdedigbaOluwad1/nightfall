@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { observePii } from "../src/analysis/observe.js";
 import { bus } from "../src/events/bus.js";
 import type { Finding } from "../src/evidence/models.js";
 import type { Gateway } from "../src/gateway/bifrostClient.js";
@@ -41,6 +42,38 @@ function baseDeps(over: Partial<LoopDeps>): Partial<LoopDeps> {
 afterEach(() => bus.clearListeners());
 
 describe("runLoop — the decide/recover loop", () => {
+  it("records a PII exposure surfaced during a run, once per URL, with masked samples", async () => {
+    const findings: Finding[] = [];
+    const url = "http://localhost:3000/api/users";
+
+    await runLoop(
+      scope,
+      gate,
+      gateway,
+      baseDeps({
+        hypothesize: async () => [],
+        attempt: async () => {
+          // Stand in for a response the attempt layer saw carrying PII; the same
+          // URL is reported twice to prove per-URL de-duplication.
+          observePii(
+            url,
+            JSON.stringify({ data: [{ user: { meta: { email: "jane@example.com" } } }] }),
+            "application/json",
+          );
+          observePii(url, JSON.stringify({ email: "jane@example.com" }), "application/json");
+          return { ok: false, note: "n/a", applicable: true };
+        },
+        record: (f) => findings.push(f),
+      }),
+    );
+
+    const pii = findings.filter((f) => f.title.startsWith("PII exposure"));
+    expect(pii).toHaveLength(1); // deduped per URL despite two reports
+    expect(pii[0]?.title).toMatch(/email/);
+    expect(pii[0]?.severity).toBe("medium");
+    expect(JSON.stringify(pii[0]?.evidence)).not.toContain("jane@example.com"); // masked
+  });
+
   it("recovers from a failed attempt and reaches the objective without a human", async () => {
     const decisions: string[] = [];
     bus.on("exploit.interpret", (e) => {

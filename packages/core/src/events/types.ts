@@ -19,6 +19,12 @@ export interface NightfallEvents {
     url: string;
     freshAfterCutoff?: boolean;
   };
+  "pii.exposure": {
+    url: string;
+    kinds: string[];
+    severity: Severity;
+    samples: { path: string; kind: string; sample: string }[];
+  };
   "hypothesis.ranked": { candidates: number; grounded: boolean };
   "exploit.attempt": { technique: string; target: string; n: number };
   "exploit.interpret": { decision: "retry" | "escalate" | "abandon" | "pivot"; note: string };

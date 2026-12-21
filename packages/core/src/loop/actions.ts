@@ -1,3 +1,4 @@
+import { observePii } from "../analysis/observe.js";
 import type { Session, SessionRequest, SessionResponse } from "../session/index.js";
 
 export interface AttemptResult {
@@ -134,6 +135,11 @@ async function rawSend(session: Session, req: SessionRequest, label?: string): P
       },
     };
   }
+
+  // Scan every attempt response for exposed PII too (recon covers the crawl;
+  // this covers responses reached only during the exploit phase). Best-effort,
+  // deduped and recorded by the loop (see agent.ts).
+  observePii(req.url, res.body, res.headers["content-type"] ?? res.headers["Content-Type"] ?? "");
 
   const snippet = res.body.slice(0, 2000);
   const base = { status: res.status, evidence: { request, response: snippet } };
