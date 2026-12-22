@@ -184,3 +184,94 @@ describe("attempt — technique-aware dispatch", () => {
     expect(sqli.ok).not.toBe(xss.ok); // the metric can now tell them apart
   });
 });
+
+describe("attempt — BackdoorCTF web-technique checks", () => {
+  const endpoint = (over: Partial<AttemptOpts> = {}): AttemptOpts => ({
+    useSession: true,
+    url: "http://localhost:3000/render",
+    ...over,
+  });
+
+  it("flags mutation XSS only when a rawtext element survives sanitization, and reports two signals", async () => {
+    // Reflects the q value verbatim into HTML → the rawtext <style> survives.
+    const vulnerable = new StubSession((req) => {
+      const q = new URL(req.url).searchParams.get("q") ?? "";
+      return { headers: { "content-type": "text/html" }, body: `<main>${q}</main>` };
+    });
+    const hit = await attempt(vulnerable, "sanitize-html mutation XSS", endpoint());
+    expect(hit.ok).toBe(true);
+    expect(hit.signals).toEqual(["raw-marker-survived", "rawtext-element-survived"]);
+
+    // A sanitizer that strips angle brackets kills the rawtext precondition.
+    const sanitized = new StubSession((req) => {
+      const q = (new URL(req.url).searchParams.get("q") ?? "").replace(/[<>]/g, "");
+      return { headers: { "content-type": "text/html" }, body: `<main>${q}</main>` };
+    });
+    const miss = await attempt(sanitized, "DOMPurify bypass", endpoint());
+    expect(miss.ok).toBe(false);
+
+    // On the bare root there is no sink to probe → not applicable, never a Juice-Shop path.
+    const root = await attempt(vulnerable, "mXSS", endpoint({ url: "http://localhost:3000/" }));
+    expect(root.ok).toBe(false);
+    expect(root.applicable).toBe(false);
+  });
+
+  it("flags a loose shared cache over a user-scoped response (web cache deception)", async () => {
+    const deceptive = new StubSession(() => ({
+      headers: {
+        "cache-control": "public, max-age=60",
+        age: "7",
+        "set-cookie": "sid=abc; Path=/",
+      },
+      body: "<p>hello user</p>",
+    }));
+    const hit = await attempt(deceptive, "web cache deception", endpoint({ url: "http://x/acct" }));
+    expect(hit.ok).toBe(true);
+    expect((hit.signals ?? []).length).toBeGreaterThanOrEqual(2);
+
+    // A properly private, cookie-varying response gives no signal.
+    const safe = new StubSession(() => ({
+      headers: { "cache-control": "private, no-store", vary: "Cookie", "set-cookie": "sid=abc" },
+      body: "<p>hello user</p>",
+    }));
+    const miss = await attempt(safe, "cache poisoning", endpoint({ url: "http://x/acct" }));
+    expect(miss.ok).toBe(false);
+  });
+
+  it("flags a path-normalization ACL bypass only when the encoded path clears a block and gains content", async () => {
+    const bypass = new StubSession((req) =>
+      req.url.includes("%70") // percent-encoded 'p' of /admin/panel
+        ? { status: 200, body: `secret ${"x".repeat(200)}` }
+        : { status: 403, body: "forbidden" },
+    );
+    const hit = await attempt(
+      bypass,
+      "URL parser path normalization bypass",
+      endpoint({
+        url: "http://localhost:3000/admin/panel",
+      }),
+    );
+    expect(hit.ok).toBe(true);
+    expect(hit.signals).toContain("status-barrier-dropped-when-encoded");
+
+    // Same status/body whether or not encoded → nothing to report.
+    const flat = new StubSession(() => ({ status: 200, body: "same" }));
+    const miss = await attempt(
+      flat,
+      "percent-encoding bypass",
+      endpoint({
+        url: "http://localhost:3000/admin/panel",
+      }),
+    );
+    expect(miss.ok).toBe(false);
+  });
+
+  it("never auto-confirms a stateful/cross-origin class — routes it to manual review", async () => {
+    const reachable = new StubSession(() => ({ status: 200, body: "ok" }));
+    for (const technique of ["SSRF via PDF export", "race condition", "prototype pollution"]) {
+      const r = await attempt(reachable, technique, endpoint());
+      expect(r.ok).toBe(false); // reachable, but a single safe read cannot prove it
+      expect(r.note).toMatch(/manual review/i);
+    }
+  });
+});

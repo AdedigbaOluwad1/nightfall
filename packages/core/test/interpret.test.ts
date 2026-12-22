@@ -29,4 +29,22 @@ describe("interpret — deterministic recovery", () => {
     const r: AttemptResult = { ok: false, note: "no signal", applicable: true };
     expect(interpret(r, { ...ctx, tier: 2 }).decision).toBe("abandon");
   });
+
+  it("confirms a positive only when it carries two independent signals", () => {
+    const two: AttemptResult = { ok: true, note: "hit", signals: ["a", "b"] };
+    expect(interpret(two, ctx).decision).toBe("confirm");
+  });
+
+  it("does not confirm a single-signal positive — escalates for a second signal when it can", () => {
+    const one: AttemptResult = { ok: true, note: "hit", signals: ["a"] };
+    expect(interpret(one, { ...ctx, canEscalate: true }).decision).toBe("escalate");
+  });
+
+  it("abandons a single-signal positive when it cannot corroborate (decoy-resistant)", () => {
+    const one: AttemptResult = { ok: true, note: "hit", signals: ["a"] };
+    expect(interpret(one, ctx).decision).toBe("abandon");
+    // A duplicated signal is still one independent signal.
+    const dup: AttemptResult = { ok: true, note: "hit", signals: ["a", "a"] };
+    expect(interpret(dup, ctx).decision).toBe("abandon");
+  });
 });
