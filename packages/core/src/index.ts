@@ -1,6 +1,7 @@
 export { observePii } from "./analysis/observe.js";
 export {
   classifyField,
+  escalateSeverity,
   type PiiHit,
   type PiiKind,
   type PiiSignal,

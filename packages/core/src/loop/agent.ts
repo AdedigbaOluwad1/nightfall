@@ -1,4 +1,5 @@
 import { resolve } from "node:path";
+import { escalateSeverity } from "../analysis/pii.js";
 import { bus } from "../events/bus.js";
 import type { NightfallEvents } from "../events/types.js";
 import type { Finding } from "../evidence/models.js";
@@ -127,20 +128,26 @@ function toFinding(item: WorkItem, result: AttemptResult): Finding {
   };
 }
 
-/** Build a Finding from a PII exposure. Samples are already masked. */
+/**
+ * Build a Finding from a PII exposure. Samples are already masked. An exposure
+ * seen WITHOUT authentication is escalated one severity level above its
+ * category baseline — unauthenticated PII is the highest-value finding class.
+ */
 function piiFinding(e: NightfallEvents["pii.exposure"]): Finding {
+  const severity = e.authenticated ? e.severity : escalateSeverity(e.severity);
+  const context = e.authenticated ? "authenticated" : "UNAUTHENTICATED";
   return {
     id: crypto.randomUUID(),
-    title: `PII exposure (${e.kinds.join(", ")}) at ${e.url}`,
-    severity: e.severity,
+    title: `PII exposure (${e.kinds.join(", ")}, ${context}) at ${e.url}`,
+    severity,
     evidence: e.samples.map((s) => ({
       request: `GET ${e.url}`,
       response: `${s.path}: ${s.kind} = ${s.sample}`,
-      note: "PII detected in response (value masked)",
+      note: `PII detected in response (value masked; ${context} request)`,
     })),
-    remediation:
-      "Confirm whether this field should be exposed to the requesting principal; " +
-      "scope PII to authorized, authenticated contexts and strip it from public responses.",
+    remediation: e.authenticated
+      ? "Confirm this field should be visible to the authenticated principal; apply least-privilege and strip fields the client does not need."
+      : "Served to an unauthenticated request — scope PII behind authentication and strip it from public responses.",
   };
 }
 
@@ -329,22 +336,16 @@ export async function runLoop(
 
   const deps = buildDeps(scope, gate, gateway, override);
 
-  // Record PII exposures surfaced by recon or the attempt layer. One finding
-  // per URL (first wins), so a surface re-scanned during the loop is not
-  // reported twice. This runs in every mode — PII is an observation, not an
-  // exploit — so the highest-value finding class is surfaced automatically.
-  const seenPii = new Set<string>();
+  // Collect PII exposures surfaced by recon or the attempt layer, one per URL.
+  // When the same surface is seen both with and without auth, keep the
+  // unauthenticated sighting — it escalates the finding, and the escalated one
+  // is the one that matters. Findings are flushed once, at run end.
+  const piiByUrl = new Map<string, NightfallEvents["pii.exposure"]>();
   const onPii = (e: NightfallEvents["pii.exposure"]) => {
-    if (seenPii.has(e.url)) return;
-    seenPii.add(e.url);
-    const finding = piiFinding(e);
-    deps.record(finding);
-    state.findings++;
-    bus.emit("finding.confirmed", {
-      id: finding.id,
-      title: finding.title,
-      severity: finding.severity,
-    });
+    const prev = piiByUrl.get(e.url);
+    // First sighting wins, except an unauthenticated sighting supersedes an
+    // authenticated one for the same URL.
+    if (!prev || (prev.authenticated && !e.authenticated)) piiByUrl.set(e.url, e);
   };
 
   bus.on("scope.blocked", onBlocked);
@@ -356,6 +357,16 @@ export async function runLoop(
   try {
     await drive(scope, state, deps);
   } finally {
+    for (const e of piiByUrl.values()) {
+      const finding = piiFinding(e);
+      deps.record(finding);
+      state.findings++;
+      bus.emit("finding.confirmed", {
+        id: finding.id,
+        title: finding.title,
+        severity: finding.severity,
+      });
+    }
     await deps.session.dispose().catch(() => undefined);
     bus.off("scope.blocked", onBlocked);
     bus.off("gateway.call", onCost);

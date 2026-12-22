@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   classifyField,
+  escalateSeverity,
   piiKinds,
   piiSeverity,
   scanJson,
@@ -99,6 +100,13 @@ describe("pii — field classifier", () => {
 
     const high = scanJson({ email: "a@b.co", payment: "4242424242424242" });
     expect(piiSeverity(high)).toBe("high"); // card outranks email
+  });
+
+  it("escalateSeverity bumps one level and caps at critical", () => {
+    expect(escalateSeverity("low")).toBe("medium");
+    expect(escalateSeverity("medium")).toBe("high");
+    expect(escalateSeverity("high")).toBe("critical");
+    expect(escalateSeverity("critical")).toBe("critical");
   });
 
   it("returns nothing for a clean response", () => {

@@ -42,7 +42,7 @@ function baseDeps(over: Partial<LoopDeps>): Partial<LoopDeps> {
 afterEach(() => bus.clearListeners());
 
 describe("runLoop — the decide/recover loop", () => {
-  it("records a PII exposure surfaced during a run, once per URL, with masked samples", async () => {
+  it("records a PII exposure once per URL, with masked samples, keeping category severity when authenticated", async () => {
     const findings: Finding[] = [];
     const url = "http://localhost:3000/api/users";
 
@@ -53,14 +53,13 @@ describe("runLoop — the decide/recover loop", () => {
       baseDeps({
         hypothesize: async () => [],
         attempt: async () => {
-          // Stand in for a response the attempt layer saw carrying PII; the same
-          // URL is reported twice to prove per-URL de-duplication.
-          observePii(
-            url,
-            JSON.stringify({ data: [{ user: { meta: { email: "jane@example.com" } } }] }),
-            "application/json",
-          );
-          observePii(url, JSON.stringify({ email: "jane@example.com" }), "application/json");
+          // Stand in for an authenticated response carrying PII; reported twice
+          // on the same URL to prove per-URL de-duplication.
+          const body = JSON.stringify({
+            data: [{ user: { meta: { email: "jane@example.com" } } }],
+          });
+          observePii(url, body, "application/json", true);
+          observePii(url, JSON.stringify({ email: "jane@example.com" }), "application/json", true);
           return { ok: false, note: "n/a", applicable: true };
         },
         record: (f) => findings.push(f),
@@ -70,8 +69,37 @@ describe("runLoop — the decide/recover loop", () => {
     const pii = findings.filter((f) => f.title.startsWith("PII exposure"));
     expect(pii).toHaveLength(1); // deduped per URL despite two reports
     expect(pii[0]?.title).toMatch(/email/);
-    expect(pii[0]?.severity).toBe("medium");
+    expect(pii[0]?.title).toMatch(/authenticated/);
+    expect(pii[0]?.severity).toBe("medium"); // category baseline under auth
     expect(JSON.stringify(pii[0]?.evidence)).not.toContain("jane@example.com"); // masked
+  });
+
+  it("escalates an unauthenticated PII exposure above its category baseline", async () => {
+    const findings: Finding[] = [];
+    const url = "http://localhost:3000/api/users";
+
+    await runLoop(
+      scope,
+      gate,
+      gateway,
+      baseDeps({
+        hypothesize: async () => [],
+        attempt: async () => {
+          const body = JSON.stringify({ email: "jane@example.com" });
+          // Seen first behind auth (medium), then WITHOUT auth: the
+          // unauthenticated sighting must win and escalate to high.
+          observePii(url, body, "application/json", true);
+          observePii(url, body, "application/json", false);
+          return { ok: false, note: "n/a", applicable: true };
+        },
+        record: (f) => findings.push(f),
+      }),
+    );
+
+    const pii = findings.filter((f) => f.title.startsWith("PII exposure"));
+    expect(pii).toHaveLength(1); // still one finding for the URL
+    expect(pii[0]?.title).toMatch(/UNAUTHENTICATED/);
+    expect(pii[0]?.severity).toBe("high"); // medium escalated by the unauth context
   });
 
   it("recovers from a failed attempt and reaches the objective without a human", async () => {

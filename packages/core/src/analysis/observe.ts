@@ -7,9 +7,16 @@ import { piiKinds, piiSeverity, scanResponse } from "./pii.js";
  * scanning hiccup can never break a crawl or an attempt. This keeps
  * analysis/pii.ts pure (no event bus) while giving recon and the attempt layer
  * a one-line hook that reports every response. Recording is centralized in the
- * loop, which subscribes to pii.exposure (see agent.ts).
+ * loop, which subscribes to pii.exposure (see agent.ts). `authenticated` is the
+ * fetching session's auth state, so an exposure seen without auth can be
+ * escalated above its category baseline.
  */
-export function observePii(url: string, body: string, contentType = ""): void {
+export function observePii(
+  url: string,
+  body: string,
+  contentType = "",
+  authenticated = false,
+): void {
   try {
     const hits = scanResponse(body, contentType);
     if (hits.length === 0) return;
@@ -17,6 +24,7 @@ export function observePii(url: string, body: string, contentType = ""): void {
       url,
       kinds: piiKinds(hits),
       severity: piiSeverity(hits),
+      authenticated,
       samples: hits.slice(0, 12).map((h) => ({ path: h.path, kind: h.kind, sample: h.sample })),
     });
   } catch {

@@ -14,7 +14,13 @@ export class BrowserSession implements Session {
   readonly tier = 2 as const;
   private browser?: Browser;
   private page?: Page;
+  private loggedIn = false;
   private readonly limiter: RateLimiter;
+
+  /** True once a credentialed login has succeeded on this session. */
+  get authenticated(): boolean {
+    return this.loggedIn;
+  }
 
   constructor(
     private readonly scope: ScopeFile,
@@ -72,6 +78,7 @@ export class BrowserSession implements Session {
 
     // Settle without letting a missing navigation throw.
     await page.waitForLoadState("networkidle", { timeout: 10_000 }).catch(() => undefined);
+    this.loggedIn = true;
     bus.emit("session.login", { boundary: this.boundary, tier: 2 });
   }
 

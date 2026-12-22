@@ -299,6 +299,18 @@ export function piiSeverity(hits: PiiHit[]): Severity {
   return found ?? "low";
 }
 
+/**
+ * Escalate a severity one level (capped at critical). Applied to a PII exposure
+ * seen WITHOUT authentication: a medium email/phone becomes high, a high card
+ * becomes critical. PII seen only behind auth keeps its category baseline.
+ */
+export function escalateSeverity(severity: Severity): Severity {
+  const order: Severity[] = ["info", "low", "medium", "high", "critical"];
+  const idx = order.indexOf(severity);
+  if (idx === -1) return severity;
+  return order[Math.min(idx + 1, order.length - 1)] ?? severity;
+}
+
 /** The distinct kinds present in a set of hits, in first-seen order. */
 export function piiKinds(hits: PiiHit[]): PiiKind[] {
   const out: PiiKind[] = [];

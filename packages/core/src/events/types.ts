@@ -22,7 +22,10 @@ export interface NightfallEvents {
   "pii.exposure": {
     url: string;
     kinds: string[];
+    /** Category-baseline severity (before any auth-context escalation). */
     severity: Severity;
+    /** Whether the fetching session was authenticated. */
+    authenticated: boolean;
     samples: { path: string; kind: string; sample: string }[];
   };
   "hypothesis.ranked": { candidates: number; grounded: boolean };
