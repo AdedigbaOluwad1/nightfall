@@ -19,6 +19,15 @@ export interface NightfallEvents {
     url: string;
     freshAfterCutoff?: boolean;
   };
+  "pii.exposure": {
+    url: string;
+    kinds: string[];
+    /** Category-baseline severity (before any auth-context escalation). */
+    severity: Severity;
+    /** Whether the fetching session was authenticated. */
+    authenticated: boolean;
+    samples: { path: string; kind: string; sample: string }[];
+  };
   "hypothesis.ranked": { candidates: number; grounded: boolean };
   "exploit.attempt": { technique: string; target: string; n: number };
   "exploit.interpret": {

@@ -1,3 +1,16 @@
+export { observePii } from "./analysis/observe.js";
+export {
+  classifyField,
+  escalateSeverity,
+  type PiiHit,
+  type PiiKind,
+  type PiiSignal,
+  piiKinds,
+  piiSeverity,
+  scanJson,
+  scanResponse,
+  scanText,
+} from "./analysis/pii.js";
 export { bus } from "./events/bus.js";
 export * from "./events/types.js";
 export { Finding } from "./evidence/models.js";

@@ -14,6 +14,12 @@ export interface SessionResponse {
 /** Common surface for Tier 1 (HTTP) and Tier 2 (browser). */
 export interface Session {
   readonly tier: 1 | 2;
+  /**
+   * Whether this session currently carries authentication (a credentialed
+   * login has succeeded). Undefined is treated as unauthenticated. Used to
+   * escalate a PII exposure seen without auth above its category baseline.
+   */
+  readonly authenticated?: boolean;
   login(): Promise<void>;
   request(req: SessionRequest): Promise<SessionResponse>;
   /**

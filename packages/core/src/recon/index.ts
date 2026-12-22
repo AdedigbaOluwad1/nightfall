@@ -1,5 +1,6 @@
 import * as cheerio from "cheerio";
 import { execa } from "execa";
+import { observePii } from "../analysis/observe.js";
 import { bus } from "../events/bus.js";
 import type { ScopeGate } from "../scope/gate.js";
 import type { ScopeFile } from "../scope/schema.js";
@@ -100,6 +101,12 @@ export async function recon(
 
     for (const fp of parseFingerprints(res)) fingerprints.push(fp);
     bus.emit("recon.found", { endpoint: url });
+
+    // Scan every crawled response for exposed PII. This runs in the safe
+    // "recon" posture too (no payloads), so a live target's first API response
+    // is checked for leaked personal data the moment it is seen. The session's
+    // auth state rides along so an unauthenticated exposure can be escalated.
+    observePii(url, res.body, res.headers["content-type"] ?? "", session.authenticated === true);
 
     // Follow links and record forms as attackable endpoints.
     if (/html/i.test(res.headers["content-type"] ?? "") || /<html/i.test(res.body)) {

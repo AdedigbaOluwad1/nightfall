@@ -18,6 +18,11 @@ export class HttpSession implements Session {
   private readonly fetch = makeFetchCookie(fetch, this.jar);
   private loggedIn = false;
 
+  /** True once a credentialed login has succeeded on this session. */
+  get authenticated(): boolean {
+    return this.loggedIn;
+  }
+
   private readonly limiter: RateLimiter;
 
   constructor(
