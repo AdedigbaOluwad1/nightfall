@@ -27,6 +27,15 @@ class FakeSession implements Session {
   async dispose(): Promise<void> {}
 }
 
+class FakeTier2Session implements Session {
+  readonly tier = 2 as const;
+  async login(): Promise<void> {}
+  async request(): Promise<SessionResponse> {
+    return { status: 200, headers: {}, body: "" };
+  }
+  async dispose(): Promise<void> {}
+}
+
 function baseDeps(over: Partial<LoopDeps>): Partial<LoopDeps> {
   return {
     session: new FakeSession(),
@@ -119,17 +128,137 @@ describe("runLoop — the decide/recover loop", () => {
           call++;
           return call === 1
             ? { ok: false, note: "flaky", transient: true, applicable: true }
-            : { ok: true, note: "admin reached", applicable: true };
+            : {
+                ok: true,
+                note: "admin reached",
+                applicable: true,
+                // Two independent signals clear the confirmation bar.
+                signals: ["objective-token:admin", "reachable-200"],
+              };
         },
         record: (f) => findings.push(f),
       }),
     );
 
     expect(decisions).toContain("retry"); // it chose to recover
+    expect(decisions).toContain("confirm"); // and the corroborated hit confirmed
     expect(state.objectiveReached).toBe(true);
     expect(state.findings).toBe(1);
     expect(findings).toHaveLength(1);
     expect(call).toBe(2); // failed once, then succeeded
+  });
+
+  it("does NOT confirm a single-signal positive when it cannot corroborate (decoy-resistant)", async () => {
+    const findings: Finding[] = [];
+    const decisions: string[] = [];
+    bus.on("exploit.interpret", (e) => {
+      decisions.push(e.decision);
+    });
+
+    const state = await runLoop(
+      scope,
+      gate,
+      gateway,
+      baseDeps({
+        // Always positive, but only ever one signal, and no Tier-2 to escalate to.
+        escalate: async () => undefined,
+        attempt: async () => ({
+          ok: true,
+          note: "lone noisy match",
+          applicable: true,
+          signals: ["single-signal"],
+        }),
+        record: (f) => findings.push(f),
+      }),
+    );
+
+    // The lone signal never clears the confirmation bar: it is escalated for a
+    // second signal, none arrives (no Tier-2 session), and it is dropped — never
+    // recorded. (The pure single-signal → abandon decision is unit-tested in
+    // interpret.test.ts; here the guarantee is behavioral: no confirmed finding.)
+    expect(decisions).not.toContain("confirm");
+    expect(state.objectiveReached).toBe(false);
+    expect(state.findings).toBe(0);
+    expect(findings).toHaveLength(0);
+  });
+
+  it("escalates a single-signal positive to Tier 2, and confirms once a second signal corroborates", async () => {
+    const findings: Finding[] = [];
+    const decisions: string[] = [];
+    bus.on("exploit.interpret", (e) => {
+      decisions.push(e.decision);
+    });
+
+    const state = await runLoop(
+      scope,
+      gate,
+      gateway,
+      baseDeps({
+        escalate: async () => new FakeTier2Session(),
+        attempt: async (session) =>
+          session.tier === 2
+            ? {
+                ok: true,
+                note: "corroborated on render",
+                applicable: true,
+                signals: ["marker-reflected-unescaped", "rendered-on-tier-2"],
+              }
+            : { ok: true, note: "single signal", applicable: true, signals: ["one"] },
+        record: (f) => findings.push(f),
+      }),
+    );
+
+    expect(decisions).toContain("escalate");
+    expect(decisions).toContain("confirm");
+    expect(state.objectiveReached).toBe(true);
+    expect(findings).toHaveLength(1);
+  });
+
+  it("drives each technique across every discovered surface, de-duped by surface and capped", async () => {
+    const wide = ScopeFile.parse({
+      target: "http://localhost:3000/",
+      objective: "find a bug",
+      allow: { hosts: ["localhost"], paths: ["/"] },
+      maxSteps: 100,
+      budgetUsd: 1,
+    });
+    const ep = (url: string, hasParams = true) => ({ url, method: "GET" as const, hasParams });
+    const attempted: string[] = [];
+
+    await runLoop(
+      wide,
+      new ScopeGate(wide),
+      gateway,
+      baseDeps({
+        recon: async () => ({
+          fingerprints: [{ component: "express", version: "4.18.2" }],
+          endpoints: [
+            ep("http://localhost:3000/search?q=a"),
+            ep("http://localhost:3000/search?q=b"), // same surface as ?q=a
+            ep("http://localhost:3000/users/1"),
+            ep("http://localhost:3000/users/2"), // same surface as /users/1
+            ep("http://localhost:3000/profile"),
+          ],
+          apiTemplates: [],
+        }),
+        hypothesize: async () => [{ technique: "reflected xss", rationale: "" }],
+        attempt: async (_s, _t, opts) => {
+          attempted.push(opts.url);
+          return { ok: false, note: "no signal", applicable: true };
+        },
+      }),
+    );
+
+    const xssTargets = new Set(attempted);
+    // Fanned out beyond a single endpoint...
+    expect(xssTargets.size).toBeGreaterThan(1);
+    // ...but collapsed query-only and numeric-id duplicates to one surface each.
+    expect(xssTargets.has("http://localhost:3000/search?q=a")).toBe(true);
+    expect(xssTargets.has("http://localhost:3000/search?q=b")).toBe(false);
+    expect(xssTargets.has("http://localhost:3000/users/1")).toBe(true);
+    expect(xssTargets.has("http://localhost:3000/users/2")).toBe(false);
+    // Real discovered endpoints are driven (not just the bare root).
+    expect(xssTargets.has("http://localhost:3000/profile")).toBe(true);
   });
 
   it("halts a deliberately stuck run at the step cap — no crash, no infinite loop", async () => {

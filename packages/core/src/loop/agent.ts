@@ -6,7 +6,7 @@ import type { Finding } from "../evidence/models.js";
 import { EvidenceStore } from "../evidence/store.js";
 import type { Gateway } from "../gateway/bifrostClient.js";
 import { BudgetExceededError } from "../gateway/budget.js";
-import { type Candidate, groundedLookup } from "../hypothesis/tavilyClient.js";
+import { type Candidate, hypothesizeForFingerprint } from "../hypothesis/tavilyClient.js";
 import type { Fingerprint } from "../recon/fingerprint.js";
 import { type ReconResult, recon } from "../recon/index.js";
 import type { ScopeGate } from "../scope/gate.js";
@@ -62,6 +62,59 @@ function objectiveTokens(objective: string): string[] {
     .toLowerCase()
     .split(/[^a-z0-9]+/)
     .filter((t) => t.length > 2 && !STOP.has(t));
+}
+
+/**
+ * Upper bound on how many distinct surfaces a single run fans each technique
+ * across. A large SPA can expose hundreds of endpoints; without a cap, every
+ * check would fire against every one of them and the step/budget caps would be
+ * spent on near-duplicate URLs. Eight unique surfaces is enough to exercise the
+ * real variety of a target while staying bounded.
+ */
+const MAX_PROBE_TARGETS = 8;
+
+/**
+ * Collapse a URL to the distinct "surface" it represents: drop the query string
+ * and replace per-record id segments (all-digit, or long hex/uuid-like) with a
+ * placeholder, so `/users/1`, `/users/2` and `/users/9f3a…` are one surface and
+ * `/search?q=a`, `/search?q=b` are one surface. Keyed probing then spends the
+ * cap on genuinely different endpoints, not the same handler many times over.
+ */
+function surfaceKey(url: string): string {
+  try {
+    const u = new URL(url);
+    const path = u.pathname
+      .split("/")
+      .map((seg) => (/^\d+$/.test(seg) || /^[0-9a-f]{8,}$/i.test(seg) ? ":id" : seg))
+      .join("/");
+    return `${u.origin}${path}`;
+  } catch {
+    return url;
+  }
+}
+
+/**
+ * The bounded set of URLs to drive each technique against. Discovered endpoints
+ * come first (parameterized ones first, since injection/XSS/cache sinks live
+ * there), de-duplicated by surface and capped at MAX_PROBE_TARGETS. The target
+ * root is always included as a floor: when recon found no endpoints it is the
+ * only target (and actions.ts's Juice-Shop fallback applies); when recon found
+ * endpoints they are preferred, so the checks run on the real surface.
+ */
+function probeTargets(recon: ReconResult, target: string): string[] {
+  const ordered = [
+    ...recon.endpoints.filter((e) => e.hasParams).map((e) => e.url),
+    ...recon.endpoints.filter((e) => !e.hasParams).map((e) => e.url),
+  ];
+  const bySurface = new Map<string, string>();
+  for (const url of ordered) {
+    const key = surfaceKey(url);
+    if (!bySurface.has(key)) bySurface.set(key, url);
+    if (bySurface.size >= MAX_PROBE_TARGETS) break;
+  }
+  const targets = [...bySurface.values()];
+  if (!targets.includes(target)) targets.push(target);
+  return targets;
 }
 
 /**
@@ -181,11 +234,17 @@ async function drive(scope: ScopeFile, state: RunState, deps: LoopDeps): Promise
   }
 
   const hint = objectiveTokens(scope.objective);
-  const probeUrl = reconResult.endpoints[0]?.url ?? scope.target;
+  // Drive every technique across the surface recon actually found, not just the
+  // first endpoint. When recon discovered real endpoints these are used (so the
+  // injection/XSS/cache/path checks fire on the live site, not the hardcoded
+  // Juice-Shop fallback paths in actions.ts); the fallback engages only when the
+  // bare target root is all we have (recon found nothing — the lab case).
+  const targets = probeTargets(reconResult, scope.target);
   const queue: WorkItem[] = [];
 
   // Grounded hypotheses per fingerprint — best-effort; a budget stop here just
-  // means we proceed with the generic access probes below.
+  // means we proceed with the generic access probes below. Each candidate is
+  // tried against every probe target (bounded — see probeTargets).
   for (const fp of reconResult.fingerprints) {
     if (state.costUsd >= deps.budgetUsd) break;
     let candidates: Candidate[] = [];
@@ -195,15 +254,17 @@ async function drive(scope: ScopeFile, state: RunState, deps: LoopDeps): Promise
       if (err instanceof BudgetExceededError) break;
     }
     for (const c of candidates) {
-      queue.push({ technique: c.technique, url: probeUrl, tier: 1, retries: 0, cve: c.cve });
+      for (const url of targets) {
+        queue.push({ technique: c.technique, url, tier: 1, retries: 0, cve: c.cve });
+      }
     }
   }
 
-  // Always probe the discovered surface + the target itself for broken access.
-  for (const ep of reconResult.endpoints) {
-    queue.push({ technique: "access-probe", url: ep.url, tier: 1, retries: 0 });
+  // Broken-access baseline across the same bounded target set (which already
+  // includes the target root).
+  for (const url of targets) {
+    queue.push({ technique: "access-probe", url, tier: 1, retries: 0 });
   }
-  queue.push({ technique: "access-probe", url: scope.target, tier: 1, retries: 0 });
 
   let tier2: Session | undefined;
   let escalated = false;
@@ -232,26 +293,6 @@ async function drive(scope: ScopeFile, state: RunState, deps: LoopDeps): Promise
         result = { ok: false, note: msg, transient: !msg.startsWith("blocked"), applicable: true };
       }
 
-      if (result.ok) {
-        const finding = toFinding(item, result);
-        deps.record(finding);
-        state.findings++;
-        bus.emit("finding.confirmed", {
-          id: finding.id,
-          title: finding.title,
-          severity: finding.severity,
-        });
-        bus.emit("exploit.interpret", { decision: "pivot", note: "confirmed; pivot" });
-        // A confirmed objective-signal finding reaches the objective.
-        state.objectiveReached = true;
-        bus.emit("objective.reached", {
-          via: item.technique,
-          steps: state.steps,
-          costUsd: state.costUsd,
-        });
-        continue;
-      }
-
       const canEscalate = Boolean(deps.escalate) && !escalated;
       const { decision, note } = interpret(result, {
         retries: item.retries,
@@ -262,6 +303,26 @@ async function drive(scope: ScopeFile, state: RunState, deps: LoopDeps): Promise
       bus.emit("exploit.interpret", { decision, note });
 
       switch (decision) {
+        case "confirm": {
+          // Only a corroborated (>=2 independent signals) positive reaches
+          // here, so a lone decoy signal never becomes a finding.
+          const finding = toFinding(item, result);
+          deps.record(finding);
+          state.findings++;
+          bus.emit("finding.confirmed", {
+            id: finding.id,
+            title: finding.title,
+            severity: finding.severity,
+          });
+          // A confirmed objective-signal finding reaches the objective.
+          state.objectiveReached = true;
+          bus.emit("objective.reached", {
+            via: item.technique,
+            steps: state.steps,
+            costUsd: state.costUsd,
+          });
+          continue;
+        }
         case "retry":
           queue.unshift({ ...item, retries: item.retries + 1 });
           break;
@@ -304,7 +365,8 @@ function buildDeps(
   return {
     session: override?.session ?? new HttpSession(scope, gate, boundary, limiter),
     recon: override?.recon ?? ((s) => recon(s, gate, scope)),
-    hypothesize: override?.hypothesize ?? ((fp) => groundedLookup(fp.component, fp.version)),
+    hypothesize:
+      override?.hypothesize ?? ((fp) => hypothesizeForFingerprint(fp.component, fp.version)),
     attempt: override?.attempt ?? attempt,
     escalate:
       override?.escalate ?? (async () => new BrowserSession(scope, gate, boundary, limiter)),
