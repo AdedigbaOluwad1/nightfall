@@ -6,9 +6,9 @@ export interface GateDecision {
 }
 
 /**
- * Segment-aware prefix match. "/audio" matches "/audio" and "/audio/clip" but
- * NOT "/audiobook" — a path prefix is a route boundary, not a raw string
- * prefix, so scope can't leak to a sibling route. "/" matches every path.
+ * ALLOW-side, segment-aware prefix match. "/audio" matches "/audio" and
+ * "/audio/clip" but NOT "/audiobook" — on the allow side a prefix is a route
+ * boundary, so scope can't LEAK to a sibling route. "/" matches every path.
  */
 function pathMatches(path: string, prefix: string): boolean {
   if (prefix === "/") return true;
@@ -17,10 +17,27 @@ function pathMatches(path: string, prefix: string): boolean {
 }
 
 /**
+ * DENY-side, RAW prefix match — deliberately broader than the allow side. A deny
+ * prefix also blocks sibling-prefixed routes: deny "/admin" blocks "/admin",
+ * "/admin/x", AND "/admin-backup" / "/administrator". Deny errs toward blocking
+ * MORE, the fail-closed direction; using the segment-aware matcher here would
+ * WIDEN what the agent may touch past what the operator fenced off. The cost is
+ * that a deny can also catch an unintended sibling (deny "/logout" blocks
+ * "/logouts") — acceptable in a deny-by-default gate, where over-blocking beats
+ * probing a region the operator meant to exclude.
+ */
+function denyMatches(path: string, prefix: string): boolean {
+  if (prefix === "/") return true;
+  const p = prefix.endsWith("/") ? prefix.slice(0, -1) : prefix;
+  return path.startsWith(p);
+}
+
+/**
  * Deny-by-default request gate. THE most important file in the repo.
  * - No LLM/model call may ever be added here.
  * - A request is allowed only if its host is in allow.hosts AND its path
- *   matches an allow prefix AND matches no deny prefix.
+ *   matches an allow prefix (segment-aware) AND matches no deny prefix
+ *   (raw-prefix, so deny blocks siblings too — fail closed).
  * Out-of-scope access is an automatic challenge failure, so this errs closed.
  */
 export class ScopeGate {
@@ -41,7 +58,7 @@ export class ScopeGate {
 
     const path = url.pathname;
     for (const denied of this.scope.deny.paths) {
-      if (pathMatches(path, denied)) {
+      if (denyMatches(path, denied)) {
         return { allowed: false, reason: `path ${path} matches deny ${denied}` };
       }
     }
