@@ -36,6 +36,9 @@ export interface NightfallEvents {
   };
   "gateway.call": { step: StepType; model: string; costUsd: number; cacheHit: boolean };
   "session.login": { boundary: string; tier: 1 | 2 };
+  "session.auth_failed": { boundary: string; tier: 1 | 2; reason: string };
+  "session.reauth": { boundary: string };
+  "session.reauth_failed": { boundary: string; reason: string };
   "finding.confirmed": { id: string; title: string; severity: Severity };
   "objective.reached": { via: string; steps: number; costUsd: number };
   "run.end": { runId: string; findings: number; blocked: number; costUsd: number };

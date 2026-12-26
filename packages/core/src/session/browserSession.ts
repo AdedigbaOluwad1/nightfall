@@ -48,7 +48,9 @@ export class BrowserSession implements Session {
 
   async login(): Promise<void> {
     const cred = this.scope.credentials.find((c) => c.boundary === this.boundary);
-    if (!cred) return;
+    // The Tier-2 browser login drives an HTML form. Token/header credentials are
+    // a Tier-1 concern; a browser boundary with one simply stays unauthenticated.
+    if (!cred || cred.kind !== "form") return;
     const page = await this.ensure();
     const d = this.gate.check(cred.loginUrl);
     if (!d.allowed) throw new Error(`login URL out of scope: ${d.reason}`);
