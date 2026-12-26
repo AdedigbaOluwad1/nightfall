@@ -1,7 +1,9 @@
 import { type Browser, chromium, type Page } from "playwright";
+import { CookieJar } from "tough-cookie";
 import { bus } from "../events/bus.js";
 import type { ScopeGate } from "../scope/gate.js";
 import type { ScopeFile } from "../scope/schema.js";
+import { authStrategyFor } from "./auth.js";
 import type { Session, SessionRequest, SessionResponse } from "./index.js";
 import { RateLimiter } from "./rateLimiter.js";
 
@@ -16,6 +18,8 @@ export class BrowserSession implements Session {
   private page?: Page;
   private loggedIn = false;
   private readonly limiter: RateLimiter;
+  /** Bearer/API-key headers to inject on every browser request (token scopes). */
+  private extraHeaders?: Record<string, string>;
 
   /** True once a credentialed login has succeeded on this session. */
   get authenticated(): boolean {
@@ -42,15 +46,45 @@ export class BrowserSession implements Session {
         bus.emit("scope.blocked", { url: route.request().url(), reason: d.reason });
         return route.abort();
       });
+      // Carry bearer/API-key auth onto every browser request for token scopes.
+      if (this.extraHeaders) await this.page.setExtraHTTPHeaders(this.extraHeaders);
     }
     return this.page;
   }
 
+  /** Gate-checked + throttled fetch, for minting an OAuth2 token outside the browser. */
+  private async fetchGated(url: string, init?: RequestInit): Promise<Response> {
+    const decision = this.gate.check(url);
+    if (!decision.allowed) {
+      bus.emit("scope.blocked", { url, reason: decision.reason });
+      throw new Error(`blocked by scope gate: ${decision.reason}`);
+    }
+    await this.limiter.wait();
+    return fetch(url, init);
+  }
+
   async login(): Promise<void> {
     const cred = this.scope.credentials.find((c) => c.boundary === this.boundary);
-    // The Tier-2 browser login drives an HTML form. Token/header credentials are
-    // a Tier-1 concern; a browser boundary with one simply stays unauthenticated.
-    if (!cred || cred.kind !== "form") return;
+    if (!cred) return;
+
+    // Token/header credentials: mint (OAuth2) if needed, then inject the auth
+    // header on every browser request so Tier-2 escalation runs AUTHENTICATED
+    // for token scopes (not just form logins). No browser launch here — the
+    // header is applied lazily when the page is created (see ensure()).
+    if (cred.kind !== "form") {
+      const strategy = authStrategyFor(cred);
+      await strategy.authenticate(
+        (url, init) => this.fetchGated(url, init),
+        new CookieJar(),
+        this.scope.target,
+      );
+      const headers = strategy.authHeaders();
+      if (Object.keys(headers).length > 0) this.extraHeaders = headers;
+      this.loggedIn = true;
+      bus.emit("session.login", { boundary: this.boundary, tier: 2 });
+      return;
+    }
+
     const page = await this.ensure();
     const d = this.gate.check(cred.loginUrl);
     if (!d.allowed) throw new Error(`login URL out of scope: ${d.reason}`);
