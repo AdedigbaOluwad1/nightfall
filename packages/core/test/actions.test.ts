@@ -275,3 +275,41 @@ describe("attempt — BackdoorCTF web-technique checks", () => {
     }
   });
 });
+
+describe("cacheExposureCheck — independent corroboration (review #3)", () => {
+  it("does NOT confirm on public + Set-Cookie + no Vary without a real cache hit", async () => {
+    // The old pair of signals were a strict subset of each other, so this
+    // (merely public-cacheable, never actually cached) auto-confirmed. It must not.
+    const s = new StubSession(() => ({
+      headers: { "cache-control": "public", "set-cookie": "sid=abc; Path=/" },
+      body: "user dashboard",
+    }));
+    const r = await attempt(s, "web cache deception", opts());
+    expect(r.ok).toBeFalsy();
+  });
+
+  it("confirms when an ACTUAL shared-cache hit serves a publicly-cacheable user response with no Vary", async () => {
+    const s = new StubSession((req) => ({
+      headers: { "cache-control": "public", age: "120", "set-cookie": "sid=abc; Path=/" },
+      body: req.url.includes("nfcb") ? "variant" : "user dashboard",
+    }));
+    const r = await attempt(s, "web cache deception", opts());
+    expect(r.ok).toBe(true); // hit+user-state AND public+no-vary = two independent signals
+  });
+});
+
+describe("manualReviewProbe — leads persist (review #6)", () => {
+  it("flags a reachable race-condition surface as a review lead (never ok)", async () => {
+    const s = new StubSession(() => ({ status: 200, body: "ok" }));
+    const r = await attempt(s, "race condition", opts());
+    expect(r.ok).toBe(false);
+    expect(r.review).toBe(true);
+    expect(r.applicable).toBe(true);
+  });
+
+  it("does not flag an unreachable surface for review", async () => {
+    const s = new StubSession(() => ({ status: 404, body: "" }));
+    const r = await attempt(s, "SSRF", opts());
+    expect(r.review).toBeFalsy();
+  });
+});

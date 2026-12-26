@@ -21,6 +21,12 @@ export interface Session {
    */
   readonly authenticated?: boolean;
   login(): Promise<void>;
+  /**
+   * Probe whether this session currently carries working auth (not bounced to a
+   * login form / 401). Used by login() to refuse a false "authenticated" and by
+   * the re-auth path. Optional: Tier-2/mock sessions may omit it.
+   */
+  verify?(): Promise<boolean>;
   request(req: SessionRequest): Promise<SessionResponse>;
   /**
    * Capture a screenshot to `path` and return it, or `undefined` when the
@@ -30,5 +36,14 @@ export interface Session {
   dispose(): Promise<void>;
 }
 
+export {
+  type AuthStrategy,
+  authStrategyFor,
+  BearerAuth,
+  FormAuth,
+  type GatedFetch,
+  HeaderAuth,
+} from "./auth.js";
 export { BrowserSession } from "./browserSession.js";
 export { HttpSession } from "./httpSession.js";
+export { type SessionFactory, SessionManager } from "./manager.js";

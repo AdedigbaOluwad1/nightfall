@@ -17,6 +17,12 @@ export interface AttemptResult {
    * as an unproven lead, never an auto-confirmed finding.
    */
   signals?: string[];
+  /**
+   * A reachable but unprovable-by-safe-read lead (race / SSRF / proto-pollution
+   * / XS-leak class). Never `ok`; the loop persists it as an informational
+   * finding for a human, rather than discarding it.
+   */
+  review?: boolean;
   evidence?: { request: string; response: string; note?: string };
 }
 
@@ -511,8 +517,11 @@ async function mutationXssCheck(
  *     the cache key ignores the query string (poisoning / deception surface).
  * All reads; it never leaves a poisoned key behind for a real user.
  *
- * Two signals required: a loose/shared-cache indicator AND either a missing
- * Vary-on-cookie or a query-insensitive cache key.
+ * Two of three INDEPENDENT signals required: (A) a genuine shared-cache HIT of a
+ * user-state response, (B) a publicly-cacheable user-state response with no
+ * Vary:Cookie, or (C) a query-insensitive cache key. (A) needs a real Age/X-Cache
+ * hit — being marked `public` alone is not enough — so a plain public+cookie page
+ * no longer trips two signals on its own.
  */
 async function cacheExposureCheck(
   session: Session,
@@ -529,14 +538,13 @@ async function cacheExposureCheck(
   const vary = header(res.headers, "vary").toLowerCase();
   const setCookie = header(res.headers, "set-cookie");
 
-  const shared =
-    age !== "" ||
-    xcache.includes("hit") ||
-    (cacheControl.includes("public") &&
-      !cacheControl.includes("private") &&
-      !cacheControl.includes("no-store"));
-  // A response that is both cacheable-shared AND carries a per-user cookie is the
-  // web-cache-deception shape: a private page into a shared cache.
+  // An ACTUAL shared-cache hit (behavioral evidence), distinct from merely being
+  // marked cacheable (configuration). A `Cache-Control: public` alone is NOT a hit.
+  const cacheHit = age !== "" || xcache.includes("hit");
+  const publicCacheable =
+    cacheControl.includes("public") &&
+    !cacheControl.includes("private") &&
+    !cacheControl.includes("no-store");
   const carriesUserState = setCookie !== "";
   const varyProtectsCookie = vary.includes("cookie");
 
@@ -544,12 +552,20 @@ async function cacheExposureCheck(
   // means the cache key ignores the query string.
   const bustUrl = withParam(opts.url, "nfcb", String(Date.now()));
   const second = await peekBody(session, bustUrl);
-  const queryInsensitiveKey =
-    second !== "" && second === snippet && (age !== "" || xcache.includes("hit"));
+  const queryInsensitiveKey = second !== "" && second === snippet && cacheHit;
 
+  // Three INDEPENDENT signals — no one implies another, so corroboration is real:
+  //  (A) behavioral: a response carrying user state was actually served from a
+  //      shared cache (a genuine hit), regardless of Vary;
+  //  (B) configurational: a user-state response is marked publicly cacheable with
+  //      no Vary:Cookie — the misconfiguration, independent of any observed hit;
+  //  (C) the cache key ignores the query string.
+  // The old pair was a strict subset (both fired on public+cookie+no-vary with no
+  // real hit), auto-confirming a false positive; (A) now needs a real hit.
   const signals: string[] = [];
-  if (shared && carriesUserState) signals.push("shared-cache-of-user-response");
-  if (shared && !varyProtectsCookie && carriesUserState) signals.push("missing-vary-on-cookie");
+  if (cacheHit && carriesUserState) signals.push("shared-cache-hit-of-user-response");
+  if (publicCacheable && carriesUserState && !varyProtectsCookie)
+    signals.push("misconfigured-public-cache-no-vary");
   if (queryInsensitiveKey) signals.push("cache-key-ignores-query");
 
   if (signals.length >= 2) {
@@ -835,6 +851,7 @@ async function manualReviewProbe(
     ok: false,
     note: `${technique}: surface ${reachable ? "reachable" : `status ${res.status}`}; class needs stateful/cross-origin confirmation — flagged for manual review, not auto-confirmed`,
     applicable: reachable,
+    review: reachable, // persist the lead for a human when the surface is actually reachable
     ...base,
   };
 }

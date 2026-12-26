@@ -214,6 +214,43 @@ describe("runLoop — the decide/recover loop", () => {
     expect(findings).toHaveLength(1);
   });
 
+  it("lets EVERY single-signal item escalate, not just the first (review #2)", async () => {
+    // Regression: escalation used to be gated by one global flag, so only the
+    // first lead that wanted Tier-2 got it; later single-signal positives were
+    // abandoned without corroboration. Each item should escalate on its own.
+    const tier2Techniques: string[] = [];
+    await runLoop(
+      scope,
+      gate,
+      gateway,
+      baseDeps({
+        recon: async () => ({
+          fingerprints: [{ component: "express", version: "4.18.2" }],
+          endpoints: [],
+          apiTemplates: [],
+        }),
+        hypothesize: async () => [
+          { technique: "alpha", rationale: "" },
+          { technique: "beta", rationale: "" },
+        ],
+        escalate: async () => new FakeTier2Session(),
+        attempt: async (session, technique) => {
+          if (session.tier === 2) {
+            tier2Techniques.push(technique);
+            return { ok: true, note: "still one", applicable: true, signals: ["one"] };
+          }
+          if (technique === "access-probe") {
+            return { ok: false, note: "n/a", applicable: false };
+          }
+          return { ok: true, note: "single", applicable: true, signals: ["one"] };
+        },
+        record: () => {},
+      }),
+    );
+    expect(tier2Techniques).toContain("alpha");
+    expect(tier2Techniques).toContain("beta"); // the second lead escalated too
+  });
+
   it("drives each technique across every discovered surface, de-duped by surface and capped", async () => {
     const wide = ScopeFile.parse({
       target: "http://localhost:3000/",

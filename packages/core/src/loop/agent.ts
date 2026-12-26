@@ -182,6 +182,23 @@ function toFinding(item: WorkItem, result: AttemptResult): Finding {
 }
 
 /**
+ * An unproven but reachable manual-review lead (stateful/cross-origin class we
+ * refuse to auto-confirm). Recorded at severity "info" so a human analyst gets a
+ * persisted artifact, not just a transient log line.
+ */
+function toReviewFinding(item: WorkItem, result: AttemptResult): Finding {
+  return {
+    id: crypto.randomUUID(),
+    title: `manual review: ${item.technique} at ${item.url}`,
+    severity: "info",
+    evidence: result.evidence
+      ? [{ ...result.evidence, note: result.evidence.note ?? result.note }]
+      : [{ request: `GET ${item.url}`, response: "", note: result.note }],
+    remediation: "Requires stateful or cross-origin confirmation by a human analyst.",
+  };
+}
+
+/**
  * Build a Finding from a PII exposure. Samples are already masked. An exposure
  * seen WITHOUT authentication is escalated one severity level above its
  * category baseline — unauthenticated PII is the highest-value finding class.
@@ -267,7 +284,11 @@ async function drive(scope: ScopeFile, state: RunState, deps: LoopDeps): Promise
   }
 
   let tier2: Session | undefined;
-  let escalated = false;
+  // Tier-2 is created once (lazily) and reused. We do NOT cap escalations with a
+  // single global flag: a work item escalates from tier 1 to tier 2 at most once
+  // on its own (interpret() only escalates when ctx.tier === 1), so each item's
+  // single-signal lead still gets its Tier-2 corroboration chance.
+  const reviewed = new Set<string>();
 
   try {
     while (queue.length > 0 && !state.objectiveReached) {
@@ -293,7 +314,7 @@ async function drive(scope: ScopeFile, state: RunState, deps: LoopDeps): Promise
         result = { ok: false, note: msg, transient: !msg.startsWith("blocked"), applicable: true };
       }
 
-      const canEscalate = Boolean(deps.escalate) && !escalated;
+      const canEscalate = Boolean(deps.escalate);
       const { decision, note } = interpret(result, {
         retries: item.retries,
         maxRetries: deps.maxRetries,
@@ -301,6 +322,18 @@ async function drive(scope: ScopeFile, state: RunState, deps: LoopDeps): Promise
         canEscalate,
       });
       bus.emit("exploit.interpret", { decision, note });
+
+      // Persist a reachable manual-review lead (race / SSRF / proto-pollution /
+      // XS-leak class) as an informational finding so it reaches the evidence
+      // store and report, instead of vanishing with the transient log line.
+      // Deduped per technique+url so an escalated re-attempt records it once.
+      if (result.review && result.applicable !== false) {
+        const key = `${item.technique}|${item.url}`;
+        if (!reviewed.has(key)) {
+          reviewed.add(key);
+          deps.record(toReviewFinding(item, result));
+        }
+      }
 
       switch (decision) {
         case "confirm": {
@@ -327,7 +360,6 @@ async function drive(scope: ScopeFile, state: RunState, deps: LoopDeps): Promise
           queue.unshift({ ...item, retries: item.retries + 1 });
           break;
         case "escalate": {
-          escalated = true;
           if (deps.escalate && !tier2) {
             try {
               tier2 = await deps.escalate();
